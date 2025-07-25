@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 import logging
 from typing import Dict, List
+from dotenv import load_dotenv
 
 # Import VAE trainer and inference classes
 from tools.vae.trainer import EmbeddingsTrainer
@@ -22,6 +23,7 @@ from tools.vae.inference import EmbeddingsInference
 from tools.vae.model import VAE, MaskedBetaVAE # Ensure VAE models are accessible
 
 logger = logging.getLogger(__name__)
+load_dotenv(".env")
 
 # Utility for creating cache directory
 def create_cache_dir(base_path="."):
@@ -243,29 +245,24 @@ def run_clustering_func(embeddings_path: str, processed_data_path: str, output_d
 
     eval_log = []
     best_n_clusters = num_clusters
-    
     if num_clusters is None:
         logger.info("Determining optimal number of clusters...")
-        # Range for number of clusters (adjust as needed)
         min_clusters = 2
-        # Max clusters should not exceed number of samples - 1
-        max_clusters = min(embeddings.shape[0] - 1, 10) # Max 10 clusters, or n_samples-1 if less
+        max_clusters = min(embeddings.shape[0] - 1, 10)
 
         if embeddings.shape[0] < min_clusters:
             raise ValueError(f"Not enough samples ({embeddings.shape[0]}) to perform clustering with at least {min_clusters} clusters.")
 
         best_silhouette = -1
-        best_db_index = np.inf # Lower is better for DB index
+        best_db_index = np.inf
 
         for n in range(min_clusters, max_clusters + 1):
-            if embeddings.shape[0] < n: # Cannot have more clusters than samples
+            if embeddings.shape[0] < n:
                 break
             try:
-                # Use MiniBatchKMeans for potentially faster processing on larger datasets
                 kmeans = MiniBatchKMeans(n_clusters=n, random_state=42, n_init=10)
                 clusters = kmeans.fit_predict(embeddings)
                 
-                # Only calculate scores if there's more than one unique cluster found
                 if len(np.unique(clusters)) > 1:
                     silhouette_avg = silhouette_score(embeddings, clusters)
                     db_index = davies_bouldin_score(embeddings, clusters)
@@ -273,47 +270,52 @@ def run_clustering_func(embeddings_path: str, processed_data_path: str, output_d
                     silhouette_avg = np.nan
                     db_index = np.nan
                     logger.warning(f"Clustering for {n} clusters resulted in only 1 unique cluster. Skipping score calculation.")
-                
+
                 eval_entry = {
                     'n_clusters': n,
-                    'silhouette_score': silhouette_avg,
-                    'davies_bouldin_score': db_index
+                    'silhouette_score': float(silhouette_avg) if not np.isnan(silhouette_avg) else None,
+                    'davies_bouldin_score': float(db_index) if not np.isnan(db_index) else None
                 }
-                eval_log.append(eval_entry)
-                logger.info(f"Clusters: {n}, Silhouette: {silhouette_avg:.4f}, DB Index: {db_index:.4f}")
 
-                # Choose best based on a combination, e.g., highest silhouette and lowest DB
-                # Only consider valid scores (not NaN)
+                eval_log.append(eval_entry)
+                
+                # --- FIX IS HERE: Prepare strings before logging to avoid format specifier error ---
+                log_sil = eval_entry['silhouette_score']
+                log_db = eval_entry['davies_bouldin_score']
+
+                sil_str = f"{log_sil:.4f}" if log_sil is not None else "N/A"
+                db_str = f"{log_db:.4f}" if log_db is not None else "N/A"
+                
+                logger.info(f"Clusters: {n}, Silhouette: {sil_str}, DB Index: {db_str}")
+                # --- END FIX ---
+
+
                 if not np.isnan(silhouette_avg) and not np.isnan(db_index):
-                    if silhouette_avg > best_silhouette: # Prioritize silhouette
+                    if silhouette_avg > best_silhouette:
                         best_silhouette = silhouette_avg
-                        best_db_index = db_index # Update DB for this best silhouette
+                        best_db_index = db_index
                         best_n_clusters = n
                     elif silhouette_avg == best_silhouette and db_index < best_db_index:
                         best_db_index = db_index
-                        best_n_clusters = n # Update if DB index is better for same silhouette
-
+                        best_n_clusters = n
+            
             except Exception as e:
                 logger.error(f"Could not evaluate {n} clusters: {e}")
                 eval_log.append({
-                    'n_clusters': n,
-                    'silhouette_score': np.nan,
-                    'davies_bouldin_score': np.nan,
-                    'error': str(e)
+                    'n_clusters': n, 'silhouette_score': None, 'davies_bouldin_score': None, 'error': str(e)
                 })
 
         if best_n_clusters is None:
-            raise RuntimeError("Failed to determine optimal number of clusters within the given range. Check data and cluster range.")
+            raise RuntimeError("Failed to determine optimal number of clusters. Check data and cluster range.")
         logger.info(f"Optimal number of clusters determined: {best_n_clusters}")
+    
     else:
         logger.info(f"Using specified number of clusters: {num_clusters}")
         best_n_clusters = num_clusters
-
-    # Perform final clustering with the chosen number of clusters
+    
     final_kmeans = KMeans(n_clusters=best_n_clusters, random_state=42, n_init=10)
     final_clusters = final_kmeans.fit_predict(embeddings)
 
-    # Save evaluation log if automatic determination was performed
     if num_clusters is None:
         eval_log_path = os.path.join(output_dir, f"{filename_base}_cluster_evaluation_log.json")
         with open(eval_log_path, 'w') as f:
@@ -419,174 +421,214 @@ def create_full_cluster_summary_func(shap_values, feature_names, X_data):
 
     return cluster_summaries, overall_summary_df
 
-def generate_feature_importance_func(data_path: str, cluster_path: str, output_dir: str = "analysis_results") -> Dict[str, str]:
+def get_processed_columns_for_category(original_features: List[str], all_processed_columns: List[str]) -> List[str]:
+    """Helper to map original feature names to their processed (e.g., one-hot encoded) counterparts."""
+    selected_cols = []
+    for feature in original_features:
+        # Exact match for continuous features or non-encoded categoricals
+        if feature in all_processed_columns:
+            selected_cols.append(feature)
+        # Prefix match for one-hot encoded categorical features
+        else:
+            for processed_col in all_processed_columns:
+                if processed_col.startswith(f"{feature}_"):
+                    selected_cols.append(processed_col)
+    return selected_cols
+
+def generate_feature_importance_func(
+    data_path: str,
+    cluster_path: str,
+    output_dir: str = "analysis_results",
+    feature_categories: Dict[str, List[str]] = None
+) -> Dict[str, str]:
     """
     Generate SHAP Tables for the identified clusters.
-    data_path: Path to the preprocessed data file.
-    cluster_path: Path to the clusters file (numpy array).
-    output_dir: Directory to save results.
-    Returns paths to saved SHAP summaries.
+    If feature_categories is provided, it performs SHAP analysis for each category separately.
+    Otherwise, it runs a single analysis on all features.
+
+    Returns a dictionary with the path to the main summary CSV.
     """
-    logger.info(f"Generating feature importance for data: {data_path} and clusters: {cluster_path}")
-    df = pd.read_csv(data_path) # This is the preprocessed data
+    logger.info("Generating feature importance...")
+    df = pd.read_csv(data_path)
     clusters = np.load(cluster_path)
-    filename_base = os.path.basename(data_path).replace('.csv', '')
-    
+    filename_base = os.path.basename(data_path).replace('_processed.csv', '')
+
     if len(df) != len(clusters):
-        raise ValueError(f"Mismatch in number of rows between data ({len(df)}) and clusters ({len(clusters)}). Cannot proceed with feature importance.")
+        raise ValueError(f"Data rows ({len(df)}) and cluster assignments ({len(clusters)}) do not match.")
 
-    df["cluster"] = clusters # Add cluster assignments as target variable
-    
-    feature_columns = [col for col in df.columns if col != "cluster"]
-    X, y = df[feature_columns], df["cluster"]
+    df["cluster"] = clusters
+    y = df["cluster"]
+    all_feature_columns = [col for col in df.columns if col != "cluster"]
+    X = df[all_feature_columns]
 
-    unique_clusters_y = y.unique()
-    num_unique_clusters_y = len(unique_clusters_y)
+    if len(y.unique()) < 2:
+        raise ValueError(f"The 'cluster' target has fewer than 2 unique classes ({y.unique()}). Cannot train a model.")
 
-    logger.info(f"Original 'y' (df['cluster']) unique values: {unique_clusters_y}")
-    logger.info(f"Number of unique values in original 'y': {num_unique_clusters_y}")
+    # --- Main Logic Branch ---
+    if feature_categories:
+        logger.info("Running category-based SHAP analysis.")
+        all_summaries = []
 
-    if num_unique_clusters_y < 2:
-        raise ValueError(f"Cannot generate feature importance. The 'cluster' column derived from '{cluster_path}' has only {num_unique_clusters_y} unique value(s). Multi-class classification requires at least 2 unique classes.")
+        for category_name, original_cat_features in feature_categories.items():
+            logger.info(f"--- Processing Category: {category_name} ---")
 
-    # Use a try-except block for train_test_split and model fitting
-    try:
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
-    except ValueError as e:
-        if "The least populated class in y has only 1 member, which is too few" in str(e) or "contains no samples" in str(e):
-             logger.warning(f"Stratified split failed due to very small minority class. Attempting non-stratified split. Error: {e}")
-             X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-             logger.info("Proceeding with non-stratified split.")
-        else:
-            raise e # Re-raise other ValueErrors
+            category_processed_cols = get_processed_columns_for_category(original_cat_features, all_feature_columns)
 
-    logger.info(f"y_train unique values AFTER SPLIT: {y_train.unique()}")
-    logger.info(f"y_train value counts AFTER SPLIT:\n{y_train.value_counts()}")
-    logger.info(f"Number of unique values in y_train AFTER SPLIT: {len(y_train.unique())}")
+            if not category_processed_cols:
+                logger.warning(f"No matching columns found for category '{category_name}'. Skipping.")
+                continue
 
-    logger.info(f"y_test unique values AFTER SPLIT: {y_test.unique()}")
-    logger.info(f"y_test value counts AFTER SPLIT:\n{y_test.value_counts()}")
-    logger.info(f"Number of unique values in y_test AFTER SPLIT: {len(y_test.unique())}")
+            logger.info(f"Features for this category: {category_processed_cols}")
+            X_cat = X[category_processed_cols]
 
-    num_classes_for_model = len(y_train.unique())
-    if num_classes_for_model < 2:
-        raise ValueError(f"After train/test split, the training set still has only {num_classes_for_model} unique class(es). Cannot perform multi-class classification for feature importance.")
+            try:
+                X_train, X_test, y_train, y_test = train_test_split(X_cat, y, test_size=0.2, random_state=42, stratify=y)
+            except ValueError:
+                logger.warning(f"Stratified split failed for category '{category_name}'. Using non-stratified split.")
+                X_train, X_test, y_train, y_test = train_test_split(X_cat, y, test_size=0.2, random_state=42)
 
-    # Initialize XGBoost model
-    model = XGBClassifier(
-        objective='multi:softprob',
-        eval_metric='mlogloss',
-        device="cuda" if torch.cuda.is_available() else "cpu",
-        n_estimators=1000,
-        max_depth=5,
-        random_state=42,
-        early_stopping_rounds=20,
-        num_class=num_classes_for_model # Set num_class based on actual unique classes in y_train
-    )
+            if len(y_train.unique()) < 2:
+                logger.error(f"Training data for category '{category_name}' has only one class. Skipping.")
+                continue
 
-    try:
-        # verbose=False to reduce console output during training
+            model_cat = XGBClassifier(
+                objective='multi:softprob',
+                eval_metric='mlogloss',
+                device="cuda" if torch.cuda.is_available() else "cpu",
+                n_estimators=500,
+                max_depth=5,
+                random_state=42,
+                early_stopping_rounds=20,
+                num_class=len(y.unique())
+            )
+            model_cat.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
+
+            explainer = shap.TreeExplainer(model_cat)
+            shap_values = explainer.shap_values(X_cat)
+
+            _, overall_summary_df = create_full_cluster_summary_func(
+                shap_values,
+                category_processed_cols,
+                X_cat
+            )
+
+            overall_summary_df['category'] = category_name
+            all_summaries.append(overall_summary_df)
+
+        if not all_summaries:
+            raise RuntimeError("No SHAP summaries could be generated for any category.")
+
+        final_summary_df = pd.concat(all_summaries, ignore_index=True)
+        final_summary_df = final_summary_df[['cluster', 'category', 'rank', 'feature', 'mean_shap', 'mean_abs_shap', 'pct_contribution', 'direction', 'feature_value_mean']]
+
+        summary_path = os.path.join(output_dir, f"{filename_base}_categorical_shap_summary.csv")
+        final_summary_df.to_csv(summary_path, index=False)
+        logger.info(f"Combined categorical SHAP summary saved to: {summary_path}")
+        return {"shap_summary_path": summary_path}
+
+    else:
+        # --- Fallback to original behavior with ADDED ERROR HANDLING ---
+        logger.info("Running unified SHAP analysis on all features.")
+        
+        # --- THIS IS THE FIX ---
+        # Add try-except block to handle small clusters during the split
+        try:
+            X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+        except ValueError as e:
+            if "The least populated class in y has only 1 member" in str(e):
+                logger.warning(
+                    "Stratified split failed due to a small cluster. This is common when a cluster has only one member. Retrying without stratification."
+                )
+                # Retry without stratification
+                X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+            else:
+                # Re-raise any other unexpected errors
+                raise e
+        # --- END OF FIX ---
+
+        model = XGBClassifier(
+            objective='multi:softprob',
+            eval_metric='mlogloss',
+            device="cuda" if torch.cuda.is_available() else "cpu",
+            n_estimators=1000,
+            early_stopping_rounds=20,
+            num_class=len(y.unique()),
+            random_state=42
+        )
         model.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
-    except Exception as e:
-        raise RuntimeError(f"Error during XGBoost model fitting for feature importance: {str(e)}. Check data distribution and target variable.")
+        explainer = shap.TreeExplainer(model)
+        shap_values = explainer.shap_values(X)
+        _, overall_summary_df = create_full_cluster_summary_func(shap_values, all_feature_columns, X)
+        summary_path = os.path.join(output_dir, f"{filename_base}_overall_shap_summary.csv")
+        overall_summary_df.to_csv(summary_path, index=False)
+        logger.info(f'Overall SHAP table generated and saved to {summary_path}.')
+        return {"shap_summary_path": summary_path}
 
-
-    # Generate SHAP values
-    explainer = shap.TreeExplainer(model)
-    shap_values = explainer.shap_values(X) # Use full X for SHAP values
-
-    # Ensure output directory exists for SHAP files
-    os.makedirs(output_dir, exist_ok=True)
-
-    # Clusterwise SHAP Contributions
-    cluster_specific_summaries, overall_summary_df = create_full_cluster_summary_func(
-        shap_values,
-        feature_columns, # Pass the actual feature column names
-        X # Pass the full DataFrame used for SHAP explanation
-    )
-    
-    # Save overall SHAP summary
-    overall_shap_summary_path = os.path.join(output_dir, f"{filename_base}_overall_shap_summary.csv")
-    overall_summary_df.to_csv(overall_shap_summary_path, index=False)
-    
-    # Save individual cluster SHAP summaries
-    cluster_shap_paths = {}
-    for cluster_name, df_summary in cluster_specific_summaries.items():
-        # Clean cluster_name to be file-system friendly (e.g., "Cluster_0" -> "cluster_0")
-        sanitized_cluster_name = cluster_name.lower()
-        cluster_shap_path = os.path.join(output_dir, f"{filename_base}_{sanitized_cluster_name}_shap_summary.csv")
-        df_summary.to_csv(cluster_shap_path, index=False)
-        cluster_shap_paths[cluster_name] = cluster_shap_path
-    
-    # Save the paths to a JSON file for easy access by shap_to_nlp
-    all_shap_summary_paths_config = os.path.join(output_dir, f"{filename_base}_all_shap_summary_paths.json")
-    with open(all_shap_summary_paths_config, 'w') as f:
-        json.dump(cluster_shap_paths, f, indent=4)
-    
-    logger.info(f'Overall SHAP table generated and saved to {overall_shap_summary_path}.')
-    logger.info(f'Individual cluster SHAP tables generated and saved.')
-
-    return {"overall_shap_summary_path": overall_shap_summary_path, "cluster_shap_paths_config": all_shap_summary_paths_config}
-
-
-def clusterwise_shap_to_nlp_func(shap_summary_paths_config: str, llm_model_name: str = "gpt-4o", output_dir: str = "analysis_results") -> str:
+def clusterwise_shap_to_nlp_func(shap_summary_path: str, llm_model_name: str = "gpt-4o", output_dir: str = "analysis_results") -> str:
     """
-    Convert SHAP tables to natural language descriptions for each cluster.
-    
+    Convert a categorical or unified SHAP summary table to natural language descriptions for each cluster,
+    passing all relevant features to the LLM.
+
     Args:
-        shap_summary_paths_config (str): Path to the JSON file containing paths
-                                         to individual cluster SHAP summary CSVs.
-        llm_model_name (str): The name of the LLM model to use for generating descriptions.
-        output_dir (str): Directory to save results.
+        shap_summary_path (str): Path to the SHAP summary CSV file.
+        llm_model_name (str): The name of the LLM model to use.
+        output_dir (str): Directory to save the output JSON file.
 
     Returns:
         str: Path to the JSON file containing the natural language descriptions.
     """
-    logger.info(f"Generating natural language descriptions from SHAP summaries using {llm_model_name}...")
+    logger.info(f"Generating NLP descriptions from SHAP summary: {shap_summary_path}")
     
-    with open(shap_summary_paths_config, 'r') as f:
-        cluster_shap_paths = json.load(f)
+    try:
+        summary_df = pd.read_csv(shap_summary_path)
+    except FileNotFoundError:
+        logger.error(f"SHAP summary file not found at: {shap_summary_path}")
+        return ""
 
+    filename_base = os.path.basename(shap_summary_path).split('_shap_summary.csv')[0].replace('_categorical', '').replace('_overall', '')
     descriptions = {}
-    
-    # Infer filename_base from one of the paths
-    if cluster_shap_paths:
-        first_path = list(cluster_shap_paths.values())[0]
-        # Remove common suffixes to get the base filename (e.g., 'water_quality')
-        filename_base = os.path.basename(first_path).replace("_cluster_0_shap_summary.csv", "").replace("_overall_shap_summary.csv", "")
-    else:
-        filename_base = "unknown" # Fallback if no paths are found
+    is_categorical = 'category' in summary_df.columns
 
-    for cluster_name, path in cluster_shap_paths.items():
-        logger.info(f"Processing {cluster_name} from {path}...")
+    for cluster_id in sorted(summary_df['cluster'].unique()):
+        logger.info(f"Processing Cluster {cluster_id} for NLP...")
+        cluster_data = summary_df[summary_df['cluster'] == cluster_id]
+
+        system_prompt = (
+            "You are a data storyteller. You will be given a JSON object containing the key features that define a data cluster. "
+            "Your task is to provide a human-readable summary describing the cluster's characteristics based *only* on these features. "
+            "Do NOT mention 'SHAP values', 'mean_abs_shap', or any other technical metrics like 'direction'. "
+            "Instead of saying a feature has a 'Positive' or 'Negative' direction, describe its impact naturally. For example, 'higher values of this feature are characteristic of the cluster' or 'lower values are typical'. "
+            "If the features are grouped by category, structure your narrative around those categories."
+        )
+        
+        query = ""
+
+        if is_categorical:
+            # Group all features by category without limiting their number
+            categorical_features = {}
+            for category_name in sorted(cluster_data['category'].unique()):
+                category_df = cluster_data[cluster_data['category'] == category_name]
+                # Pass ALL features for the category, selecting specific columns
+                categorical_features[category_name] = category_df[['feature', 'mean_abs_shap', 'direction']].to_dict(orient='records')
+            
+            query = f"For Cluster {cluster_id}, the defining features are grouped by category in the JSON below. Please describe the cluster based on this data:\n{json.dumps(categorical_features, indent=2)}"
+
+        else:  # Unified SHAP summary
+            # Pass ALL features for the cluster, selecting specific columns
+            features_list = cluster_data[['feature', 'mean_abs_shap', 'direction']].to_dict(orient='records')
+            query = f"For Cluster {cluster_id}, the defining features are listed in the JSON below. Please describe the cluster based on this data:\n{json.dumps(features_list, indent=2)}"
+
         try:
-            cluster_df = pd.read_csv(path)
-            
-            # Take top N features for prompt (e.g., top 10)
-            # Ensure 'feature_value_mean' is included if it exists and is useful
-            features_for_prompt = cluster_df.head(10)[['feature', 'mean_abs_shap', 'direction', 'feature_value_mean']].to_dict(orient='records')
-
-            system_prompt = (
-                "You are a data storyteller and expert analyst. Your task is to provide a concise, insightful, "
-                "and human-readable description of a data cluster based on its most impactful features. "
-                "Focus on how features drive the cluster's characteristics. "
-                "Do not mention SHAP values, technical metrics (like mean_abs_shap), or raw 'direction' unless absolutely necessary to convey meaning naturally. "
-                "Instead of 'positive/negative direction', describe the impact. "
-                "For example, if 'age' has a positive impact, describe how 'higher age' is characteristic of the cluster. "
-                "Explain what typical values or trends for these features mean for the cluster."
-                "Start your description with 'This cluster is characterized by...' or similar, followed by a clear, coherent paragraph."
-            )
-            query = f"Describe a cluster with the following key features and their impacts:\n{json.dumps(features_for_prompt, indent=2)}\n\nConsider 'feature_value_mean' to infer typical values for the cluster."
-            
             response_content = _call_llm(query, llm_model_name, system_prompt)
-            descriptions[cluster_name] = response_content
+            descriptions[f'Cluster_{cluster_id}'] = response_content
         except Exception as e:
-            logger.error(f"Error generating NLP description for {cluster_name} from {path}: {str(e)}")
-            descriptions[cluster_name] = f"Error generating description: {str(e)}"
+            logger.error(f"LLM call failed for Cluster {cluster_id}: {e}")
+            descriptions[f'Cluster_{cluster_id}'] = f"Error generating description: {e}"
 
+    # Save the descriptions to a JSON file
     output_path = os.path.join(output_dir, f"{filename_base}_cluster_descriptions.json")
     with open(output_path, "w") as f:
-        json.dump(descriptions, f, indent=2)
+        json.dump(descriptions, f, indent=4)
     
     logger.info(f'Cluster descriptions generated and saved to {output_path}.')
     return output_path

@@ -3,7 +3,7 @@ import os
 import sys
 import logging
 from analysis_pipeline import (
-    create_cache_dir, # This is a local helper, not from grooagents
+    create_cache_dir,
     load_and_preprocess_data_func,
     generate_embeddings_func,
     run_clustering_func,
@@ -43,15 +43,22 @@ def run_full_analysis(config_path: str):
     continuous_columns = config['continuous_columns']
     categorical_columns = config.get('categorical_columns', [])
     scaler_type = config.get('scaler_type', 'standard')
-    num_clusters = config.get('num_clusters', None) # Will be None if not specified in config
-    output_dir = config.get('output_dir', 'analysis_results') # Default output directory
+    num_clusters = config.get('num_clusters', None)
+    output_dir = config.get('output_dir', 'analysis_results')
+    feature_categories = config.get('feature_categories', None)
+    
+    # --- ADDED: Load LLM model name from config with a default value ---
+    llm_model = config.get('llm_model', 'gpt-4o')
+    logger.info(f"Using LLM model: {llm_model}")
 
-    # Create main output directory and cache subdirectory
+
+    if feature_categories:
+        logger.info("Feature categories found in config. Will perform category-based SHAP analysis.")
+    else:
+        logger.info("No feature categories found. Will perform unified SHAP analysis.")
+
     os.makedirs(output_dir, exist_ok=True)
-    # The create_cache_dir in analysis_pipeline.py is a local helper,
-    # it creates a 'cache' dir inside the output_dir.
-    create_cache_dir(output_dir) 
-
+    create_cache_dir(output_dir)
 
     # --- Step 1: Load and Preprocess Data ---
     logger.info("Step 1: Loading and Preprocessing Data...")
@@ -85,29 +92,26 @@ def run_full_analysis(config_path: str):
     try:
         cluster_assignment_path = run_clustering_func(
             embeddings_path=embeddings_path,
-            processed_data_path=processed_data_path, # Pass processed data path for consistency
+            processed_data_path=processed_data_path,
             output_dir=output_dir,
-            num_clusters=num_clusters # Pass from config (can be None)
+            num_clusters=num_clusters
         )
         logger.info(f"Cluster assignments saved to: {cluster_assignment_path}")
     except Exception as e:
         logger.error(f"Error during clustering: {e}")
         sys.exit(1)
-
+        
     # --- Step 4: Generate Feature Importance (SHAP) ---
     logger.info("Step 4: Generating Feature Importance (SHAP)...")
     try:
         shap_paths = generate_feature_importance_func(
-            data_path=processed_data_path, # This is the preprocessed data for SHAP
+            data_path=processed_data_path,
             cluster_path=cluster_assignment_path,
-            output_dir=output_dir
+            output_dir=output_dir,
+            feature_categories=feature_categories
         )
-        overall_shap_summary_path = shap_paths["overall_shap_summary_path"]
-        cluster_shap_paths_config = shap_paths["cluster_shap_paths_config"]
-
-        logger.info(f"Overall SHAP summary saved to: {overall_shap_summary_path}")
-        logger.info(f"Individual cluster SHAP paths config saved to: {cluster_shap_paths_config}")
-
+        shap_summary_path = shap_paths["shap_summary_path"]
+        logger.info(f"SHAP summary saved to: {shap_summary_path}")
     except Exception as e:
         logger.error(f"Error during feature importance generation: {e}")
         sys.exit(1)
@@ -115,10 +119,10 @@ def run_full_analysis(config_path: str):
     # --- Step 5: Generate Cluster Descriptions (SHAP to NLP) ---
     logger.info("Step 5: Generating Cluster Descriptions (SHAP to NLP)...")
     try:
-        # Pass the config file containing paths to individual cluster SHAP summaries
+        # --- MODIFIED: Use the llm_model variable from the config ---
         cluster_descriptions_path = clusterwise_shap_to_nlp_func(
-            shap_summary_paths_config=cluster_shap_paths_config,
-            llm_model_name="gpt-4o", # You can make this configurable if needed
+            shap_summary_path=shap_summary_path,
+            llm_model_name=llm_model,
             output_dir=output_dir
         )
         logger.info(f"Cluster descriptions saved to: {cluster_descriptions_path}")
@@ -131,7 +135,5 @@ def run_full_analysis(config_path: str):
 
 
 if __name__ == "__main__":
-    # Example usage:
-    # Make sure you have a config.yaml file in the same directory or provide its path
     default_config_path = "config.yaml"
     run_full_analysis(default_config_path)
