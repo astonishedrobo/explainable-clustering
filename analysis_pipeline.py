@@ -232,33 +232,35 @@ def generate_embeddings_func(processed_data_path: str, output_dir: str = "analys
     logger.info(f'Embeddings generated and saved to {embeddings_save_path}.')
     return embeddings_save_path
 
-def run_clustering_func(embeddings_path: str, processed_data_path: str, output_dir: str = "analysis_results", num_clusters: int = None):
+def run_clustering_func(embeddings_path: str, processed_data_path: str, output_dir: str = "analysis_results", num_clusters: int = None, interactive: bool = False):
     """
-    Runs clustering on the generated embeddings. If num_clusters is not provided,
-    it automatically determines the optimal number based on silhouette and Davies-Bouldin scores.
-    Saves cluster assignments and evaluation metrics.
-    Returns the path to the saved cluster assignments (numpy array).
+    Runs clustering on the generated embeddings.
+    If 'interactive' is True, it prompts the user to select the number of clusters.
+    Otherwise, it uses the provided 'num_clusters' or determines it automatically.
     """
     logger.info(f"Running clustering on embeddings from: {embeddings_path}")
     embeddings = pkl.load(open(embeddings_path, 'rb'))
     filename_base = os.path.basename(embeddings_path).replace("embeddings_", "").replace(".pkl", "")
 
-    eval_log = []
     best_n_clusters = num_clusters
+
+    # This block runs only if a fixed number of clusters is NOT provided in the config.
     if num_clusters is None:
-        logger.info("Determining optimal number of clusters...")
+        logger.info("Evaluating cluster quality for a range of potential cluster numbers...")
+        eval_log = []
         min_clusters = 2
         max_clusters = min(embeddings.shape[0] - 1, 10)
-
+        
         if embeddings.shape[0] < min_clusters:
-            raise ValueError(f"Not enough samples ({embeddings.shape[0]}) to perform clustering with at least {min_clusters} clusters.")
+            raise ValueError(f"Not enough samples ({embeddings.shape[0]}) to perform clustering.")
 
+        suggested_n_clusters = -1
         best_silhouette = -1
         best_db_index = np.inf
 
+        # Evaluation loop
         for n in range(min_clusters, max_clusters + 1):
-            if embeddings.shape[0] < n:
-                break
+            if embeddings.shape[0] < n: break
             try:
                 kmeans = MiniBatchKMeans(n_clusters=n, random_state=42, n_init=10)
                 clusters = kmeans.fit_predict(embeddings)
@@ -267,61 +269,70 @@ def run_clustering_func(embeddings_path: str, processed_data_path: str, output_d
                     silhouette_avg = silhouette_score(embeddings, clusters)
                     db_index = davies_bouldin_score(embeddings, clusters)
                 else:
-                    silhouette_avg = np.nan
-                    db_index = np.nan
-                    logger.warning(f"Clustering for {n} clusters resulted in only 1 unique cluster. Skipping score calculation.")
+                    silhouette_avg, db_index = np.nan, np.nan
+                    logger.warning(f"Clustering for {n} clusters resulted in only 1 unique cluster.")
 
-                eval_entry = {
-                    'n_clusters': n,
-                    'silhouette_score': float(silhouette_avg) if not np.isnan(silhouette_avg) else None,
-                    'davies_bouldin_score': float(db_index) if not np.isnan(db_index) else None
-                }
-
+                eval_entry = {'n_clusters': n, 'silhouette_score': float(silhouette_avg) if not np.isnan(silhouette_avg) else None, 'davies_bouldin_score': float(db_index) if not np.isnan(db_index) else None}
                 eval_log.append(eval_entry)
                 
-                # --- FIX IS HERE: Prepare strings before logging to avoid format specifier error ---
-                log_sil = eval_entry['silhouette_score']
-                log_db = eval_entry['davies_bouldin_score']
-
-                sil_str = f"{log_sil:.4f}" if log_sil is not None else "N/A"
-                db_str = f"{log_db:.4f}" if log_db is not None else "N/A"
-                
+                sil_str = f"{eval_entry['silhouette_score']:.4f}" if eval_entry['silhouette_score'] is not None else "N/A"
+                db_str = f"{eval_entry['davies_bouldin_score']:.4f}" if eval_entry['davies_bouldin_score'] is not None else "N/A"
                 logger.info(f"Clusters: {n}, Silhouette: {sil_str}, DB Index: {db_str}")
-                # --- END FIX ---
 
+                if not np.isnan(silhouette_avg) and silhouette_avg > best_silhouette:
+                    best_silhouette = silhouette_avg
+                    best_db_index = db_index
+                    suggested_n_clusters = n
 
-                if not np.isnan(silhouette_avg) and not np.isnan(db_index):
-                    if silhouette_avg > best_silhouette:
-                        best_silhouette = silhouette_avg
-                        best_db_index = db_index
-                        best_n_clusters = n
-                    elif silhouette_avg == best_silhouette and db_index < best_db_index:
-                        best_db_index = db_index
-                        best_n_clusters = n
-            
             except Exception as e:
                 logger.error(f"Could not evaluate {n} clusters: {e}")
-                eval_log.append({
-                    'n_clusters': n, 'silhouette_score': None, 'davies_bouldin_score': None, 'error': str(e)
-                })
-
-        if best_n_clusters is None:
-            raise RuntimeError("Failed to determine optimal number of clusters. Check data and cluster range.")
-        logger.info(f"Optimal number of clusters determined: {best_n_clusters}")
-    
-    else:
-        logger.info(f"Using specified number of clusters: {num_clusters}")
-        best_n_clusters = num_clusters
-    
-    final_kmeans = KMeans(n_clusters=best_n_clusters, random_state=42, n_init=10)
-    final_clusters = final_kmeans.fit_predict(embeddings)
-
-    if num_clusters is None:
+                eval_log.append({'n_clusters': n, 'silhouette_score': None, 'davies_bouldin_score': None, 'error': str(e)})
+        
+        # Save evaluation log for user review
         eval_log_path = os.path.join(output_dir, f"{filename_base}_cluster_evaluation_log.json")
         with open(eval_log_path, 'w') as f:
             json.dump(eval_log, f, indent=4)
         logger.info(f"Cluster evaluation log saved to {eval_log_path}.")
 
+        # --- Decision Point: Interactive or Automatic ---
+        if interactive:
+            print("\n" + "="*60)
+            print(">>> INTERACTIVE CLUSTER SELECTION <<<")
+            print(f"Cluster evaluation complete. Please examine the file:\n  {eval_log_path}")
+            print(f"The automatically suggested number of clusters is: {suggested_n_clusters}")
+            
+            while True:
+                try:
+                    user_input = input(f"Enter the desired number of clusters (or press Enter to accept {suggested_n_clusters}): ")
+                    if user_input.strip() == "":
+                        best_n_clusters = suggested_n_clusters
+                        break
+                    user_n = int(user_input)
+                    valid_ns = [e['n_clusters'] for e in eval_log if 'error' not in e]
+                    if user_n in valid_ns:
+                        best_n_clusters = user_n
+                        break
+                    else:
+                        print(f"Invalid input. Please enter a number between {min(valid_ns)} and {max(valid_ns)}.")
+                except (ValueError, TypeError):
+                    print("Invalid input. Please enter a valid integer.")
+            print("="*60 + "\n")
+            logger.info(f"User selected {best_n_clusters} clusters. Proceeding...")
+
+        else: # Automatic mode
+            if suggested_n_clusters == -1:
+                raise RuntimeError("Failed to determine optimal number of clusters automatically.")
+            best_n_clusters = suggested_n_clusters
+            logger.info(f"Optimal number of clusters automatically determined: {best_n_clusters}")
+    
+    else:
+        logger.info(f"Using specified number of clusters from config: {num_clusters}")
+
+    # --- Final Clustering ---
+    logger.info(f"Performing final clustering with {best_n_clusters} clusters...")
+    final_kmeans = KMeans(n_clusters=best_n_clusters, random_state=42, n_init=10)
+    final_clusters = final_kmeans.fit_predict(embeddings)
+    
     cluster_assignment_path = os.path.join(output_dir, f'clusters_{filename_base}.npy')
     np.save(cluster_assignment_path, final_clusters)
     logger.info(f'Cluster assignments saved to {cluster_assignment_path}.')
