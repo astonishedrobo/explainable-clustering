@@ -9,7 +9,7 @@ from sklearn.metrics import silhouette_score, davies_bouldin_score
 from xgboost import XGBClassifier
 import shap
 import torch
-from sklearn.cluster import MiniBatchKMeans, KMeans
+from sklearn.cluster import AgglomerativeClustering
 from scipy.stats import mode
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -234,9 +234,8 @@ def generate_embeddings_func(processed_data_path: str, output_dir: str = "analys
 
 def run_clustering_func(embeddings_path: str, processed_data_path: str, output_dir: str = "analysis_results", num_clusters: int = None, interactive: bool = False):
     """
-    Runs clustering on the generated embeddings.
-    If 'interactive' is True, it prompts the user to select the number of clusters.
-    Otherwise, it uses the provided 'num_clusters' or determines it automatically.
+    Runs agglomerative clustering. The optimal number of clusters is determined by maximizing the
+    ratio of silhouette score to Davies-Bouldin index, unless a specific number is provided.
     """
     logger.info(f"Running clustering on embeddings from: {embeddings_path}")
     embeddings = pkl.load(open(embeddings_path, 'rb'))
@@ -246,7 +245,7 @@ def run_clustering_func(embeddings_path: str, processed_data_path: str, output_d
 
     # This block runs only if a fixed number of clusters is NOT provided in the config.
     if num_clusters is None:
-        logger.info("Evaluating cluster quality for a range of potential cluster numbers...")
+        logger.info("Evaluating cluster quality by maximizing Silhouette Score / Davies-Bouldin Index Ratio...")
         eval_log = []
         min_clusters = 2
         max_clusters = min(embeddings.shape[0] - 1, 10)
@@ -255,38 +254,50 @@ def run_clustering_func(embeddings_path: str, processed_data_path: str, output_d
             raise ValueError(f"Not enough samples ({embeddings.shape[0]}) to perform clustering.")
 
         suggested_n_clusters = -1
-        best_silhouette = -1
-        best_db_index = np.inf
+        best_ratio_score = -1.0 # We want to maximize this ratio
 
         # Evaluation loop
         for n in range(min_clusters, max_clusters + 1):
             if embeddings.shape[0] < n: break
             try:
-                kmeans = MiniBatchKMeans(n_clusters=n, random_state=42, n_init=10)
-                clusters = kmeans.fit_predict(embeddings)
+                # Use AgglomerativeClustering for evaluation
+                agg_cluster = AgglomerativeClustering(n_clusters=n)
+                clusters = agg_cluster.fit_predict(embeddings)
                 
+                silhouette_avg, db_index, ratio_score = np.nan, np.nan, np.nan
+
                 if len(np.unique(clusters)) > 1:
                     silhouette_avg = silhouette_score(embeddings, clusters)
                     db_index = davies_bouldin_score(embeddings, clusters)
+                    # Calculate the ratio, handling potential division by zero
+                    if db_index > 1e-6: # Check for non-zero DB index
+                        ratio_score = silhouette_avg / db_index
+                    else:
+                        ratio_score = np.inf # Assign a large value if DB index is close to zero
                 else:
-                    silhouette_avg, db_index = np.nan, np.nan
                     logger.warning(f"Clustering for {n} clusters resulted in only 1 unique cluster.")
 
-                eval_entry = {'n_clusters': n, 'silhouette_score': float(silhouette_avg) if not np.isnan(silhouette_avg) else None, 'davies_bouldin_score': float(db_index) if not np.isnan(db_index) else None}
+                eval_entry = {
+                    'n_clusters': n, 
+                    'silhouette_score': float(silhouette_avg) if not np.isnan(silhouette_avg) else None, 
+                    'davies_bouldin_score': float(db_index) if not np.isnan(db_index) else None,
+                    'ratio_score': float(ratio_score) if not np.isnan(ratio_score) else None
+                }
                 eval_log.append(eval_entry)
                 
                 sil_str = f"{eval_entry['silhouette_score']:.4f}" if eval_entry['silhouette_score'] is not None else "N/A"
                 db_str = f"{eval_entry['davies_bouldin_score']:.4f}" if eval_entry['davies_bouldin_score'] is not None else "N/A"
-                logger.info(f"Clusters: {n}, Silhouette: {sil_str}, DB Index: {db_str}")
+                ratio_str = f"{eval_entry['ratio_score']:.4f}" if eval_entry['ratio_score'] is not None else "N/A"
+                logger.info(f"Clusters: {n}, Silhouette: {sil_str}, DB Index: {db_str}, Ratio (Sil/DB): {ratio_str}")
 
-                if not np.isnan(silhouette_avg) and silhouette_avg > best_silhouette:
-                    best_silhouette = silhouette_avg
-                    best_db_index = db_index
+                # Update best cluster number based on the new ratio metric
+                if not np.isnan(ratio_score) and ratio_score > best_ratio_score:
+                    best_ratio_score = ratio_score
                     suggested_n_clusters = n
 
             except Exception as e:
                 logger.error(f"Could not evaluate {n} clusters: {e}")
-                eval_log.append({'n_clusters': n, 'silhouette_score': None, 'davies_bouldin_score': None, 'error': str(e)})
+                eval_log.append({'n_clusters': n, 'silhouette_score': None, 'davies_bouldin_score': None, 'ratio_score': None, 'error': str(e)})
         
         # Save evaluation log for user review
         eval_log_path = os.path.join(output_dir, f"{filename_base}_cluster_evaluation_log.json")
@@ -329,9 +340,9 @@ def run_clustering_func(embeddings_path: str, processed_data_path: str, output_d
         logger.info(f"Using specified number of clusters from config: {num_clusters}")
 
     # --- Final Clustering ---
-    logger.info(f"Performing final clustering with {best_n_clusters} clusters...")
-    final_kmeans = KMeans(n_clusters=best_n_clusters, random_state=42, n_init=10)
-    final_clusters = final_kmeans.fit_predict(embeddings)
+    logger.info(f"Performing final Agglomerative Clustering with {best_n_clusters} clusters...")
+    final_agg_cluster = AgglomerativeClustering(n_clusters=best_n_clusters)
+    final_clusters = final_agg_cluster.fit_predict(embeddings)
     
     cluster_assignment_path = os.path.join(output_dir, f'clusters_{filename_base}.npy')
     np.save(cluster_assignment_path, final_clusters)
